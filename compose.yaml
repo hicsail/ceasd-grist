@@ -1,0 +1,87 @@
+# Compose file for CEASD Grist deployment.
+#
+# AWS S3 access:
+# Grist Enterprise allows using native AWS client for uploading snapshots to S3, which let us use AWS IAM roles rather than user/access keys.
+# Configure AWS S3 access in AWS for this EC2 container. Access is then used by both the Grist and the Backup-splunk services.
+#
+# Splunk default.yml:
+# For some reason docker compose overwrites the HEC enable-ssl setting even though this setting is recorded in
+# /opt/splunk/etc. So the bind mount of the default.yml is for the sole purpose of keeping the HEC on HTTP.
+# https://community.splunk.com/t5/Installation/Turning-off-https-for-HEC-What-do-I-need-to-do-to-make-HEC-use/m-p/596398
+
+
+services:
+  grist:
+    container_name: grist
+    image: gristlabs/grist:1.7.16
+    environment:
+      GRIST_ACTIVATION: ${GRIST_ACTIVATION}
+      GRIST_SESSION_SECRET: ${GRIST_SESSION_SECRET}
+      GRIST_DEFAULT_EMAIL: ${GRIST_DEFAULT_EMAIL}
+      GRIST_SANDBOX_FLAVOR: gvisor
+      GRIST_SINGLE_ORG: ${GRIST_SINGLE_ORG}
+      GRIST_FORCE_LOGIN: true
+      APP_HOME_URL: ${APP_HOME_URL}
+      REDIS_URL: redis://redis/1
+      GRIST_DOCS_S3_BUCKET: ${GRIST_SNAPSHOTS_AUDITLOGS_S3_BUCKET}
+      GRIST_DOCS_S3_PREFIX: snapshots/
+      AWS_REGION: ${AWS_REGION}
+    ports:
+      - "8484:8484"
+    volumes:
+      - grist-data:/persist
+
+  redis:
+    container_name: redis
+    image: redis:8.6-rc1
+
+  splunk:
+    container_name: splunk
+    image: splunk/splunk:10.0
+    ports:
+      # Admin web interface - use through ssm port forwarding.
+      - "8000:8000"
+      # 8088 is the HEC endpoint port, but it need not be open on the host.
+    environment:
+      SPLUNK_START_ARGS: --accept-license
+      SPLUNK_GENERAL_TERMS: --accept-sgt-current-at-splunk-com
+      SPLUNK_PASSWORD: ${SPLUNK_PASSWORD}
+    volumes:
+      - splunk-data-var:/opt/splunk/var
+      - splunk-data-etc:/opt/splunk/etc
+      # docker compose overwrites the HEC SSL setting for some reason, so -
+      - ./splunk-default.yml:/tmp/defaults/default.yml
+
+  backup-splunk:
+    container_name: backup-splunk
+    image: offen/docker-volume-backup:v2.47.0
+    environment:
+      # Every Saturday at 20:26 UTC (15:26 EST or 16:26 EDT)
+      BACKUP_CRON_EXPRESSION: "26 20 * * 6"
+      AWS_S3_BUCKET_NAME: ${GRIST_SNAPSHOTS_AUDITLOGS_S3_BUCKET}
+      AWS_S3_PATH: splunk-index-backups
+      AWS_IAM_ROLE_ENDPOINT: "http://169.254.169.254"
+      # Exclude hot buckets
+      BACKUP_EXCLUDE_REGEXP: "/hot_v1_.*"
+    volumes:
+      # Grist needs both the volume contents and the snapshots on s3 to recover documents
+      - type: volume
+        source: grist-data
+        target: /backup/grist-persist-data-backup
+        read_only: true
+      # Just /var because that is where the indexes are; /etc doesn't change and is easy to redo.
+      - type: volume
+        source: splunk-data-var
+        target: /backup/splunk-data-var-backup
+        read_only: true
+        volume:
+          # Exclude all the other stuff that is not the index db
+          subpath: lib/splunk/defaultdb
+
+volumes:
+  grist-data:
+    external: true
+  splunk-data-var:
+    external: true
+  splunk-data-etc:
+    external: true
