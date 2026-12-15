@@ -1,0 +1,59 @@
+# Sign-in through AWS Cognito with required two-factor (authenticator app), replacing
+# "Sign in with getgrist.com", plus the cognito-sync service, which creates and disables
+# Cognito logins to match who has access in Grist (see cognito-sync/README.md).
+#
+# Use it by adding this line to .env:
+#   COMPOSE_FILE=compose.yaml:compose.cognito.yaml
+# Undo: remove that line and run "docker compose up -d" (sign-in goes back to getgrist.com,
+# whose setting stays stored in Grist's database).
+services:
+  grist:
+    restart: unless-stopped
+    environment:
+      GRIST_LOGIN_SYSTEM_TYPE: oidc
+      GRIST_OIDC_IDP_ISSUER: "https://cognito-idp.${AWS_REGION}.amazonaws.com/${OIDC_POOL}"
+      GRIST_OIDC_IDP_CLIENT_ID: "${OIDC_CLIENT_ID}"
+      GRIST_OIDC_IDP_CLIENT_SECRET: "${OIDC_CLIENT_SECRET}"
+      GRIST_OIDC_IDP_END_SESSION_ENDPOINT: "https://${OIDC_DOMAIN}.auth.${AWS_REGION}.amazoncognito.com/logout?client_id=${OIDC_CLIENT_ID}&logout_uri=${OIDC_LOGOUT_URI}"
+      # Cognito sends email_verified as text; Grist wants true/false. Safe because only admins
+      # (and cognito-sync) create accounts, with emails we set, and users cannot change their
+      # email (the Cognito app client may write "name" only).
+      GRIST_OIDC_SP_IGNORE_EMAIL_VERIFIED: "true"
+
+  redis:
+    restart: unless-stopped
+
+  splunk:
+    restart: unless-stopped
+
+  backup-splunk:
+    restart: unless-stopped
+
+  cognito-sync:
+    container_name: cognito-sync
+    build: ./cognito-sync
+    image: ceasd-cognito-sync:local
+    restart: unless-stopped
+    read_only: true
+    environment:
+      COGNITO_POOL_ID: "${OIDC_POOL}"
+      AWS_REGION: "${AWS_REGION}"
+      GRIST_SITE: "${GRIST_SINGLE_ORG}"
+      GRIST_DB: /grist/home.sqlite3
+      # The Grist install admin's login is never disabled.
+      KEEP_ENABLED: "${GRIST_DEFAULT_EMAIL}"
+      SYNC_INTERVAL_SECONDS: "${SYNC_INTERVAL_SECONDS:-120}"
+      SUPPRESS_INVITE_DOMAINS: "${SYNC_SUPPRESS_INVITE_DOMAINS:-}"
+      DRY_RUN: "${SYNC_DRY_RUN:-false}"
+    volumes:
+      - type: volume
+        source: grist-data
+        target: /grist
+        read_only: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      - grist
